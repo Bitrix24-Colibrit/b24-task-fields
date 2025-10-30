@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bitrix24 App</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="//api.bitrix24.com/api/v1/"></script>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
+    <style>
+        html, body, #root {
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #f8fafc; /* Tailwind bg-slate-50 */
+        }
+        .material-symbols-outlined {
+            font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+            user-select: none;
+            vertical-align: middle;
+        }
+        .loader {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #3b82f6;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .drag-over-effect {
+            border-top: 2px solid #3b82f6;
+            background-color: #eff6ff;
+        }
+        .dragging {
+            opacity: 0.5;
+            background-color: #e0e7ff;
+        }
+    </style>
+</head>
+<body>
+    <div id="root" class="h-full"></div>
+    <script type="text/babel">
+        const App = () => {
+            const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+            // --- Состояния ---
+            const [isLoading, setIsLoading] = useState(true);
+            const [error, setError] = useState(null);
+            const [taskData, setTaskData] = useState(null);
+            const [fieldValues, setFieldValues] = useState({
+                coefficient: 1, plannedTime: '', reason: '', initiator: ''
+            });
+            const [fieldOrder, setFieldOrder] = useState(['coefficient', 'plannedTime', 'overrunTime', 'reason', 'initiator']);
+            
+            // Состояния для режима просмотра задачи
+            const [placement, setPlacement] = useState(null);
+            const [userFieldName, setUserFieldName] = useState('');
+            const [isDirty, setIsDirty] = useState(false); // Были ли изменения
+            const [isSaving, setIsSaving] = useState(false);
+            const [saveSuccess, setSaveSuccess] = useState(false);
+            
+            const isInitialMount = useRef(true);
+            const draggedItem = useRef(null);
+            const draggedOverItem = useRef(null);
+
+            // --- Конфигурация полей ---
+            const FIELD_CONFIG = {
+                coefficient: { label: 'Коэффициент', shortLabel: 'Коэф' },
+                plannedTime: { label: 'Плановое время выполнения (ч.)', shortLabel: 'План. время' },
+                overrunTime: { label: 'Превышение времени выполнения (ч.)', shortLabel: 'Превышение' },
+                reason: { label: 'Причина превышения тайминга', shortLabel: 'Причина' },
+                initiator: { label: 'Инициатор задачи', shortLabel: 'Инициатор' }
+            };
+
+            // --- Функции для работы с данными ---
+            // Парсит строку из Б24 в объект состояния
+            const parseStoredValue = (value) => {
+                if (!value || typeof value !== 'string') return;
+                try {
+                    const parsedValues = {};
+                    value.split(';').forEach(pair => {
+                        const [key, val] = pair.split(':').map(s => s.trim());
+                        if (key && val) {
+                            const fieldKey = Object.keys(FIELD_CONFIG).find(k => FIELD_CONFIG[k].shortLabel === key);
+                            if (fieldKey) {
+                                parsedValues[fieldKey] = val.replace(' ч', '');
+                            }
+                        }
+                    });
+                    setFieldValues(prev => ({ ...prev, ...parsedValues }));
+                } catch (e) {
+                    console.warn("Не удалось распарсить сохраненное значение поля. Используются значения по умолчанию.");
+                }
+            };
+            
+            // Формирует строку для сохранения в Б24
+            const serializeForStorage = useCallback((currentValues, currentOrder, currentOverrun) => {
+                return currentOrder
+                    .map(key => {
+                        const config = FIELD_CONFIG[key];
+                        let value;
+                        if (key === 'overrunTime') {
+                             value = currentOverrun.toFixed(2);
+                        } else {
+                            value = currentValues[key] || '';
+                        }
+                        
+                        if (value === '' || value === null) return null;
+
+                        const suffix = key === 'plannedTime' || key === 'overrunTime' ? ' ч' : '';
+                        return `${config.shortLabel}: ${value}${suffix}`;
+                    })
+                    .filter(Boolean)
+                    .join('; ');
+            }, []);
+
+            // Расчет превышения времени
+            const overrunTime = useMemo(() => {
+                const timeSpentSeconds = Number(taskData?.timeSpentInLogs) || 0;
+                const timeSpentHours = timeSpentSeconds / 3600;
+                const plannedHours = Number(fieldValues.plannedTime) || 0;
+                if (plannedHours === 0) return 0;
+                return timeSpentHours - plannedHours;
+            }, [taskData, fieldValues.plannedTime]);
+
+            // --- Эффекты ---
+            // Загрузка начальных данных
+            useEffect(() => {
+                BX24.init(() => {
+                    console.log('SDK Bitrix24 инициализирован.');
+                    try {
+                        const placementInfo = BX24.placement.info();
+                        const currentPlacement = BX24.placement.getPlacement();
+                        setPlacement(currentPlacement);
+                        
+                        const taskId = placementInfo?.options?.TASK_ID;
+                        if (!taskId) throw new Error("Не удалось получить ID задачи из контекста.");
+
+                        if(currentPlacement === 'TASKS_TASK_VIEW') {
+                            setUserFieldName(placementInfo?.options?.FIELD_NAME);
+                        }
+
+                        parseStoredValue(placementInfo.value);
+
+                        BX24.callMethod(
+                            'tasks.task.get', 
+                            { taskId: taskId, select: ['*', 'UF_*', 'TIME_SPENT_IN_LOGS'] }, 
+                            (result) => {
+                                if (result.error()) {
+                                    console.error('Ошибка при получении задачи:', result.error());
+                                    setError('Не удалось загрузить данные о задаче.');
+                                } else {
+                                    setTaskData(result.data().task);
+                                }
+                                setIsLoading(false);
+                            }
+                        );
+                    } catch (e) {
+                         console.error(e);
+                         setError(e.message);
+                         setIsLoading(false);
+                    }
+                });
+            }, []);
+
+            // Автосохранение для формы редактирования/создания
+            useEffect(() => {
+                if (isInitialMount.current || placement !== 'TASKS_TASK_USERFIELD') {
+                    isInitialMount.current = false;
+                    return;
+                }
+                
+                const valueToSave = serializeForStorage(fieldValues, fieldOrder, overrunTime);
+                BX24.placement.call('setValue', valueToSave);
+
+            }, [fieldValues, fieldOrder, placement, serializeForStorage, overrunTime]);
+
+            // --- Обработчики событий ---
+            const handleValueChange = (key, value) => {
+                setFieldValues(prev => ({ ...prev, [key]: value }));
+                setIsDirty(true);
+            };
+
+            const handleSave = () => {
+                if (!isDirty || isSaving) return;
+                setIsSaving(true);
+                setSaveSuccess(false);
+
+                const valueToSave = serializeForStorage(fieldValues, fieldOrder, overrunTime);
+                
+                BX24.callMethod(
+                    'tasks.task.update',
+                    { taskId: taskData.id, fields: { [userFieldName]: valueToSave } },
+                    (result) => {
+                        setIsSaving(false);
+                        if (result.error()) {
+                            console.error('Ошибка сохранения:', result.error());
+                            setError('Не удалось сохранить изменения.');
+                        } else {
+                            console.log('Сохранено успешно');
+                            setIsDirty(false);
+                            setSaveSuccess(true);
+                            setTimeout(() => setSaveSuccess(false), 2000); // Скрыть сообщение через 2с
+                            // BX24.refreshParentGrid(); // Раскомментировать, если нужно обновить список задач
+                        }
+                    }
+                );
+            };
+
+            // Drag-and-Drop
+            const handleDragStart = (e, index) => {
+                draggedItem.current = index;
+                e.currentTarget.classList.add('dragging');
+            };
+            const handleDragEnter = (e, index) => {
+                draggedOverItem.current = index;
+                e.currentTarget.classList.add('drag-over-effect');
+            };
+            const handleDragLeave = (e) => e.currentTarget.classList.remove('drag-over-effect');
+            const handleDragEnd = (e) => {
+                e.currentTarget.classList.remove('dragging');
+                draggedItem.current = null;
+                draggedOverItem.current = null;
+                 const fieldRows = Array.from(e.currentTarget.closest('.fields-container').children);
+                fieldRows.forEach(item => item.classList.remove('drag-over-effect'));
+            };
+            const handleDrop = () => {
+                const newFieldOrder = [...fieldOrder];
+                const draggedItemContent = newFieldOrder.splice(draggedItem.current, 1)[0];
+                newFieldOrder.splice(draggedOverItem.current, 0, draggedItemContent);
+                setFieldOrder(newFieldOrder);
+                setIsDirty(true);
+            };
+            
+            // --- Рендеринг ---
+            if (isLoading) { /* ... */ }
+            if (error) { /* ... */ }
+
+            const isOverrun = overrunTime > 0.25; // 15 минут = 0.25 часа
+
+            const renderField = (key, index) => {
+                const config = FIELD_CONFIG[key];
+                if (!config) return null;
+                let inputElement;
+
+                switch (key) {
+                    case 'coefficient':
+                        inputElement = <select value={fieldValues.coefficient} onChange={(e) => handleValueChange('coefficient', Number(e.target.value))} className="w-full p-2 border border-slate-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition"><option value="1">1</option><option value="1.25">1.25</option><option value="1.5">1.5</option><option value="2">2</option></select>;
+                        break;
+                    case 'plannedTime':
+                        inputElement = <input type="number" step="0.1" placeholder="Например, 2.5" value={fieldValues.plannedTime} onChange={(e) => handleValueChange('plannedTime', e.target.value)} className="w-full p-2 border border-slate-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition" />;
+                        break;
+                    case 'overrunTime':
+                        inputElement = <div className={`p-2 rounded-md ${isOverrun ? 'text-red-600 font-bold bg-red-50' : 'text-slate-700 bg-slate-100'}`}>{overrunTime.toFixed(2)}</div>;
+                        break;
+                    case 'reason':
+                        inputElement = <textarea rows="2" value={fieldValues.reason} onChange={(e) => handleValueChange('reason', e.target.value)} className="w-full p-2 border border-slate-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition"></textarea>;
+                        break;
+                    case 'initiator':
+                        inputElement = <input type="text" value={fieldValues.initiator} onChange={(e) => handleValueChange('initiator', e.target.value)} className="w-full p-2 border border-slate-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition" />;
+                        break;
+                    default: inputElement = null;
+                }
+
+                return (
+                    <div key={key} className="field-row grid grid-cols-[auto_1fr_3fr] gap-4 items-center p-2 rounded-md transition-colors" draggable onDragStart={(e) => handleDragStart(e, index)} onDragEnter={(e) => handleDragEnter(e, index)} onDragLeave={handleDragLeave} onDragEnd={handleDragEnd} onDrop={handleDrop} onDragOver={(e) => e.preventDefault()}>
+                        <span className="material-symbols-outlined text-slate-400 cursor-grab active:cursor-grabbing">drag_indicator</span>
+                        <label className="text-sm font-medium text-slate-600 whitespace-nowrap">{config.label}</label>
+                        {inputElement}
+                    </div>
+                );
+            };
+
+            return (
+                <div className="p-3 bg-slate-50 overflow-y-auto h-full flex flex-col">
+                    <div className="space-y-1 fields-container flex-grow">
+                        {fieldOrder.map((key, index) => renderField(key, index))}
+                    </div>
+
+                    {placement === 'TASKS_TASK_VIEW' && (
+                        <div className="flex items-center justify-end p-2 border-t border-slate-200 bg-slate-50">
+                            {saveSuccess && <span className="text-green-600 mr-4 text-sm transition-opacity">Сохранено!</span>}
+                            <button 
+                                onClick={handleSave}
+                                disabled={!isDirty || isSaving}
+                                className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-md shadow-sm hover:bg-blue-700 disabled:bg-slate-400 disabled:cursor-not-allowed flex items-center"
+                            >
+                                {isSaving && <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2"></div>}
+                                {isSaving ? 'Сохранение...' : 'Сохранить'}
+                            </button>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
